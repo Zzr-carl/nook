@@ -59,27 +59,60 @@ namespace Nook
         }
 
         /// <summary>把一个条目从源抽屉挪到目标抽屉。文件本身不动，只改归属。</summary>
-        public void MoveItemToDrawer(string sourceId, string path, string targetId)
+        public void MoveItemToDrawer(string sourceId, string path, string targetId) =>
+            MoveItemsToDrawer(sourceId, new[] { path }, targetId);
+
+        /// <summary>批量把多个条目从源抽屉挪到目标抽屉。文件本身不动，只改归属。</summary>
+        public void MoveItemsToDrawer(string sourceId, IEnumerable<string> paths, string targetId)
         {
-            if (string.IsNullOrEmpty(path) || sourceId == targetId) return;
+            if (sourceId == targetId) return;
 
             var source = State.Drawers.FirstOrDefault(d => d.Id == sourceId);
             var target = State.Drawers.FirstOrDefault(d => d.Id == targetId);
             if (source == null || target == null) return;
 
-            var item = source.Items.FirstOrDefault(
-                i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
-            if (item == null) return;
+            int moved = 0;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrEmpty(path)) continue;
 
-            source.Items.Remove(item);
-            target.Items.Add(item);
-            _justMoved[item.Path] = DateTime.Now;
+                var item = source.Items.FirstOrDefault(
+                    i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
+                if (item == null) continue;
+
+                source.Items.Remove(item);
+                if (!target.Items.Any(i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase)))
+                    target.Items.Add(item);
+
+                _justMoved[item.Path] = DateTime.Now;
+                moved++;
+            }
+
+            if (moved == 0) return;
+
             Save();
 
             if (_panels.TryGetValue(sourceId, out var from)) from.ReloadIcons();
             if (_panels.TryGetValue(targetId, out var to)) to.ReloadIcons();
+            Tray?.Rebuild();
 
-            Log.Write($"moved to drawer: {item.Path} → {target.Name}");
+            Log.Write($"moved {moved} item(s) to drawer: {source.Name} → {target.Name}");
+        }
+
+        public bool IsDrawerExpanded(string drawerId) =>
+            _panels.TryGetValue(drawerId, out var panel) && panel.IsExpanded;
+
+        public void CloseAllExpandedPanels()
+        {
+            foreach (var panel in _panels.Values)
+            {
+                if (panel.IsExpanded) panel.ClosePanelNow();
+            }
+        }
+
+        public void Dispose()
+        {
+            Rail?.Cleanup();
         }
 
         public void Save() => Store.Save(State);
@@ -117,19 +150,69 @@ namespace Nook
                 .ContinueWith(_ => Application.Current.Dispatcher.Invoke(() => OpenDrawer(data)));
         }
 
+        public DrawerData GetOrCreateDrawerByName(string name)
+        {
+            var existing = State.Drawers.FirstOrDefault(
+                d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) return existing;
+
+            var created = NewData(name);
+            State.Drawers.Add(created);
+            return created;
+        }
+
+        public void CommitBatchImport()
+        {
+            // 若默认的空「常用」抽屉没装任何东西且已有其它新分类抽屉，自动清掉避免空占位
+            if (State.Drawers.Count > 1)
+            {
+                State.Drawers.RemoveAll(d => d.Name == "常用" && d.Items.Count == 0 && !_panels.ContainsKey(d.Id));
+            }
+
+            Save();
+            Rail?.Rebuild();
+            Rail?.ShowRail();
+            Tray?.Rebuild();
+            foreach (var w in _panels.Values) w.ReloadIcons();
+        }
+
+        public void ShowImportWindow(DrawerData? preferred = null) => Tray?.ShowImportWindow(preferred);
+
         public void DeleteDrawer(DrawerData data)
         {
+            var stuck = new List<string>();
+
+            foreach (var item in data.Items.ToArray())
+            {
+                if (!ItemStore.MoveBack(item))
+                {
+                    stuck.Add(System.IO.Path.GetFileName(item.Path));
+                    continue;
+                }
+
+                IconSnapshot.Delete(item.IconCache);
+                data.Items.Remove(item);
+            }
+
+            if (stuck.Count > 0)
+            {
+                Save();
+                if (_panels.TryGetValue(data.Id, out var existing)) existing.ReloadIcons();
+                Tray?.Rebuild();
+
+                MessageBox.Show(
+                    $"抽屉「{data.Name}」中以下项目无法还原回原位置（可能正在使用或被占用），已保留在此抽屉中以免文件丢失：\n\n"
+                    + string.Join("\n", stuck)
+                    + "\n\n请关闭占用程序后再删除抽屉。",
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             if (_panels.TryGetValue(data.Id, out var window))
             {
                 window.ClosePanelNow();
                 _panels.Remove(data.Id);
                 try { window.Close(); } catch { }
-            }
-
-            foreach (var item in data.Items)
-            {
-                ItemStore.MoveBack(item);
-                IconSnapshot.Delete(item.IconCache);
             }
 
             State.Drawers.RemoveAll(d => d.Id == data.Id);
@@ -174,8 +257,12 @@ namespace Nook
             _panels.Clear();
             State = state;
             App.HoverToOpen = state.HoverToOpen;
+            App.ApplyAccent(state.AccentColor);
+            IconMemory.Clear();
 
             Rail?.Rebuild();
+            Rail?.RefreshAccent();
+            Rail?.ApplyAlwaysVisible();
             Tray?.Rebuild();
 
             // 缺的图标快照在后台补齐，别等用户第一次展开时才去问 shell
@@ -250,23 +337,33 @@ namespace Nook
 
         public void ScheduleIconFill()
         {
+            // 先在调用线程拍一份快照，避免后台线程直接遍历 UI 线程正在改动的 List
+            var snapshot = new List<(ItemData item, string itemPath, string? iconCache, string drawerId)>();
+
+            foreach (var drawer in State.Drawers)
+                foreach (var item in drawer.Items)
+                    snapshot.Add((item, item.Path, item.IconCache, drawer.Id));
+
+            if (snapshot.Count == 0) return;
+
             Task.Run(() =>
             {
-                var pending = new List<(ItemData item, string drawerId)>();
+                var pending = new List<(ItemData item, string itemPath, string drawerId)>();
 
-                foreach (var drawer in State.Drawers)
-                    foreach (var item in drawer.Items)
-                        if (string.IsNullOrEmpty(item.IconCache) || !System.IO.File.Exists(item.IconCache))
-                            pending.Add((item, drawer.Id));
+                foreach (var entry in snapshot)
+                {
+                    if (string.IsNullOrEmpty(entry.iconCache) || !System.IO.File.Exists(entry.iconCache))
+                        pending.Add((entry.item, entry.itemPath, entry.drawerId));
+                }
 
                 if (pending.Count == 0) return;
 
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 int captured = 0;
 
-                foreach (var (item, drawerId) in pending)
+                foreach (var (item, itemPath, drawerId) in pending)
                 {
-                    string? png = IconSnapshot.Capture(item.Path, drawerId);
+                    string? png = IconSnapshot.Capture(itemPath, drawerId);
                     if (png == null) continue;
 
                     var target = item;
@@ -318,6 +415,7 @@ namespace Nook
         public void RestoreAllToDesktop()
         {
             int restored = 0;
+            var stuck = new List<string>();
 
             foreach (var drawer in State.Drawers)
             {
@@ -325,22 +423,37 @@ namespace Nook
                 {
                     if (string.IsNullOrEmpty(item.OriginalPath)) continue;
 
-                    ItemStore.MoveBack(item);
+                    if (!ItemStore.MoveBack(item))
+                    {
+                        stuck.Add(System.IO.Path.GetFileName(item.Path));
+                        continue;
+                    }
+
+                    IconSnapshot.Delete(item.IconCache);
                     drawer.Items.Remove(item);
                     restored++;
                 }
             }
 
-            if (restored == 0) return;
+            if (restored > 0)
+            {
+                Log.Write($"restore all (global): {restored}");
+                Save();
 
-            Log.Write($"restore all (global): {restored}");
-            Save();
+                foreach (var w in _panels.Values) w.ReloadIcons();
+                Tray?.Rebuild();
 
-            foreach (var w in _panels.Values) w.ReloadIcons();
-            Tray?.Rebuild();
+                // 缺的图标快照在后台补齐，别等用户第一次展开时才去问 shell
+                ScheduleIconFill();
+            }
 
-            // 缺的图标快照在后台补齐，别等用户第一次展开时才去问 shell
-            ScheduleIconFill();
+            if (stuck.Count > 0)
+            {
+                MessageBox.Show(
+                    "以下项目无法还原到桌面（文件可能正在使用或被占用），已继续保留在抽屉中以免丢失：\n\n"
+                    + string.Join("\n", stuck),
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 }

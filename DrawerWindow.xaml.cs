@@ -24,17 +24,25 @@ namespace Nook
         /// <summary>跨抽屉拖动时，让目标知道条目从哪来、是哪个。</summary>
         public const string DragDrawerFormat = "NookDragDrawerId";
         public const string DragPathFormat = "NookDragItemPath";
+        public const string DragPathsFormat = "NookDragItemPaths";
 
         private readonly ObservableCollection<DrawerItem> _items = new();
         private readonly DrawerItem _addTile = new("", isAddTile: true);
         private readonly DrawerData _data;
         private readonly DrawerManager _manager;
 
+        private MonitorMetrics _monitor = MonitorHelper.Primary();
         private bool _expanded;
         private bool _opening;
+        private int _animVersion;
         private bool _renaming;
+        private bool _itemsDirty = true;
+        private bool _migrated;
         private DrawerItem? _dragCandidate;
+        private DrawerItem? _deferSingleSelect;
+        private int _selectionAnchor = -1;
         private Point _dragStart;
+        private DateTime _scrollPauseUntil = DateTime.MinValue;
 
         private readonly DispatcherTimer _collapseWatch;
         private bool _pendingCollapse;
@@ -75,7 +83,7 @@ namespace Nook
                 if (Mouse.LeftButton == MouseButtonState.Pressed) return;
 
                 _collapseWatch.Stop();
-                if (_pendingCollapse && _expanded && !SuppressAutoCollapse)
+                if (_pendingCollapse && _expanded && !SuppressAutoCollapse && !_data.Pinned)
                     _ = CollapseAsync();
 
                 _pendingCollapse = false;
@@ -121,14 +129,7 @@ namespace Nook
                 _ = CollapseAsync("deactivated");
             };
 
-            PreviewKeyDown += (_, e) =>
-            {
-                if (e.Key == Key.Escape && _expanded && !_renaming)
-                {
-                    _ = CollapseAsync("esc");
-                    e.Handled = true;
-                }
-            };
+            PreviewKeyDown += OnPreviewKeyDown;
 
             SourceInitialized += (_, _) => WindowStyleHelper.HideFromAltTab(this);
         }
@@ -218,9 +219,8 @@ namespace Nook
         private double _anchorX;
 
         /// <summary>按当前图标尺寸和条目数算出面板该多宽多高。</summary>
-        private (double w, double h) MeasurePanel()
+        private (double w, double h) MeasurePanel(Rect workDip)
         {
-            var box = SystemParameters.WorkArea;
             var m = CardMetrics.For(_data.IconSize);
 
             // 方案 A：所有抽屉统一 6 列，行数按条目叠。宽度永远一致，整齐优先
@@ -230,14 +230,14 @@ namespace Nook
             int rows = Math.Max(1, (int)Math.Ceiling(total / (double)cols));
 
             double w = 24 + cols * (m.CardWidth + 2);
-            double h = Math.Clamp(66 + 12 + rows * (m.CardHeight + 2) + 10, 180, box.Height - 140);
+            double h = Math.Clamp(66 + 12 + rows * (m.CardHeight + 2) + 10, 180, Math.Max(220, workDip.Height - 140));
             return (w, h);
         }
 
         /// <summary>换位时把面板平移到新的刻度下方。</summary>
         internal void GlideTo(double centerX)
         {
-            var box = SystemParameters.WorkArea;
+            var box = _monitor.WorkDip;
             _anchorX = centerX;
 
             double left = Math.Max(box.Left + 12, Math.Min(centerX - Width / 2, box.Right - 12 - Width));
@@ -261,8 +261,8 @@ namespace Nook
         {
             if (!_expanded) return;
 
-            var box = SystemParameters.WorkArea;
-            var (w, h) = MeasurePanel();
+            var box = _monitor.WorkDip;
+            var (w, h) = MeasurePanel(box);
 
             Width = w;
             Height = h;
@@ -275,18 +275,45 @@ namespace Nook
         }
 
         /// <summary>从轨的下沿垂落展开。centerX 是刻度中心，top 是轨的下沿。</summary>
-        public async Task OpenPanelAsync(double centerX, double top)
+        public async Task OpenPanelAsync(double centerX, double top, MonitorMetrics? monitor = null)
         {
             if (_expanded) return;
 
-            var box = SystemParameters.WorkArea;
+            int version = ++_animVersion;
+            _monitor = monitor ?? MonitorHelper.Primary();
+            var box = _monitor.WorkDip;
             _anchorX = centerX;
             var openClock = System.Diagnostics.Stopwatch.StartNew();
 
-            var (w, h) = MeasurePanel();
+            var (w, h) = MeasurePanel(box);
 
             double left = Math.Max(box.Left + 12, Math.Min(centerX - w / 2, box.Right - 12 - w));
             double t = Math.Min(top, box.Bottom - h - 12);
+
+            // 异步预抓背景：不阻塞 UI 线程，也避免窗口显示后抓到自己
+            int capX = (int)Math.Round(left * _monitor.ScaleX);
+            int capY = (int)Math.Round(t * _monitor.ScaleY);
+            int capW = (int)Math.Round(w * _monitor.ScaleX);
+            int capH = (int)Math.Round(h * _monitor.ScaleY);
+
+            var clock2 = System.Diagnostics.Stopwatch.StartNew();
+            var initialBackdrop = await Task.Run(() =>
+            {
+                var img = Glass.Capture(capX, capY, capW, capH, out int sig, _glassSignature, false);
+                return (img, sig);
+            });
+            if (version != _animVersion) return;
+
+            if (initialBackdrop.img != null)
+            {
+                _glassSignature = initialBackdrop.sig;
+                _hasGlassSignature = true;
+                Backdrop.Source = initialBackdrop.img;
+            }
+            Log.Write($"backdrop: {_data.Name} {clock2.ElapsedMilliseconds}ms");
+
+            // 跨屏时先切物理位置触发 PerMonitorV2 DPI 更新
+            MonitorHelper.MoveWindowToPx(this, capX, capY);
 
             RootGrid.Opacity = 0;
             Left = left;
@@ -294,14 +321,18 @@ namespace Nook
             Width = w;
             Height = h;
 
-            // 先抓背景再显示窗口：窗口一显示，抓到的就是它自己（或正在消失的预览卡）
-            var clock2 = System.Diagnostics.Stopwatch.StartNew();
-            CaptureBackdropNow();
-            Log.Write($"backdrop: {_data.Name} {clock2.ElapsedMilliseconds}ms");
+            if (_itemsDirty)
+            {
+                LoadItems(loadIcons: false);
+                _itemsDirty = false;
+            }
+            else
+            {
+                UpdateLabels();
+            }
 
             _opening = true;
             Show();
-            UpdateLayout();
 
             _expanded = true;
             _opening = false;
@@ -309,12 +340,9 @@ namespace Nook
             ExpandedLayer.Visibility = Visibility.Visible;
             ExpandedLayer.Opacity = 1;
             ExpandedLayer.RenderTransform = null;
-            LoadItems(loadIcons: false);
 
             var geo = new RectangleGeometry(new Rect(0, 0, w, 0));
             RootGrid.Clip = geo;
-
-            _glassWatch?.Start();
 
             // 图标和动画并行：命中缓存的已经贴上了，未命中的在这 300ms 里补完
             var icons = LoadIconsAsync();
@@ -325,16 +353,24 @@ namespace Nook
 
             await icons;
 
+            if (version != _animVersion) return;
+
             Log.Write($"open: {_data.Name} 动画 {openClock.ElapsedMilliseconds}ms");
 
             RootGrid.Clip = null;
             WindowStyleHelper.SetTopmost(this);
+
+            // 动画结束后再启动实时玻璃刷新，避免展开过程抢占分层窗口重绘
+            _glassWatch?.Start();
         }
 
         public async void ClosePanelNow()
         {
             if (!_expanded) return;
             _expanded = false;
+            int version = ++_animVersion;
+            _glassWatch?.Stop();
+            _hasGlassSignature = false;
 
             try
             {
@@ -349,6 +385,8 @@ namespace Nook
                     Animate(RootGrid, UIElement.OpacityProperty, 0, 170));
             }
             catch { }
+
+            if (version != _animVersion) return;
 
             RootGrid.Clip = null;
             ExpandedLayer.Visibility = Visibility.Collapsed;
@@ -376,54 +414,73 @@ namespace Nook
         }
 
         private int _glassSignature;
-
-        private void CaptureBackdropNow()
-        {
-            int x = PixelX(), y = PixelY(), w = PixelW(), h = PixelH();
-
-            var shot = Glass.Capture(x, y, w, h, out int sig);
-            if (shot == null) return;
-
-            if (sig == _glassSignature) return;   // 桌面没动静，别白贴一张
-
-            _glassSignature = sig;
-            Backdrop.Source = shot;
-        }
+        private bool _hasGlassSignature;
 
         private bool _glassBusy;
-        private int _glassSamples;
 
         /// <summary>抓屏和模糊丢到后台线程，别占 UI 线程；结果回 UI 线程贴图。</summary>
         private async void RefreshGlassAsync()
         {
-            if (!_expanded || _glassBusy || !IsVisible) return;
+            if (!_expanded || _glassBusy || !IsVisible || _draggingOut) return;
+            if (DateTime.Now < _scrollPauseUntil) return;
+
+            if (!MonitorHelper.TryGetWindowRectPx(this, out int x, out int y, out int w, out int h))
+                return;
 
             _glassBusy = true;
             try
             {
-                int x = PixelX(), y = PixelY(), w = PixelW(), h = PixelH();
+                int prevSig = _glassSignature;
+                bool hasPrev = _hasGlassSignature;
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var result = await Task.Run(() =>
                 {
-                    var img = Glass.Capture(x, y, w, h, out int sig);
+                    var img = Glass.Capture(x, y, w, h, out int sig, prevSig, hasPrev);
                     return (img, sig);
                 });
                 sw.Stop();
 
                 // 按单次耗时自动调间隔：太快会吃 CPU，太慢会看出延迟
-                int ms = (int)Math.Clamp(sw.ElapsedMilliseconds * 4, 45, 260);
-                if (_glassWatch != null && Math.Abs(_glassWatch.Interval.TotalMilliseconds - ms) > 20)
+                int ms = (int)Math.Clamp(sw.ElapsedMilliseconds * 5, 90, 320);
+                if (_glassWatch != null && Math.Abs(_glassWatch.Interval.TotalMilliseconds - ms) > 25)
                     _glassWatch.Interval = TimeSpan.FromMilliseconds(ms);
 
-                if (result.img != null && _expanded && result.sig != _glassSignature)
+                if (result.img != null && _expanded)
                 {
                     _glassSignature = result.sig;
+                    _hasGlassSignature = true;
                     Backdrop.Source = result.img;
                 }
             }
             catch { }
             finally { _glassBusy = false; }
+        }
+
+        private void ItemsScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (Math.Abs(e.VerticalChange) > 0.1)
+                _scrollPauseUntil = DateTime.Now.AddMilliseconds(220);
+        }
+
+        private void HeaderBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            // 固定的抽屉允许拖标题栏任意摆位，实现多抽屉并排钉在桌面
+            if (!_data.Pinned || e.ClickCount != 1 || _renaming) return;
+
+            try
+            {
+                DragMove();
+                _monitor = MonitorHelper.FromWindow(this);
+                _hasGlassSignature = false;
+                RefreshGlassAsync();
+            }
+            catch { }
+        }
+
+        private void RootGrid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            ClearSelection();
         }
 
         private void UpdateClip()
@@ -437,11 +494,6 @@ namespace Nook
             GlassShell.CornerRadius = new CornerRadius(r);
             HairlineBorder.CornerRadius = new CornerRadius(r);
         }
-
-        private int PixelX() => (int)Math.Round(Left * VisualTreeHelper.GetDpi(this).DpiScaleX);
-        private int PixelY() => (int)Math.Round(Top * VisualTreeHelper.GetDpi(this).DpiScaleY);
-        private int PixelW() => (int)Math.Round(Width * VisualTreeHelper.GetDpi(this).DpiScaleX);
-        private int PixelH() => (int)Math.Round(Height * VisualTreeHelper.GetDpi(this).DpiScaleY);
 
         public void SavePng(string path)
         {
@@ -505,16 +557,22 @@ namespace Nook
 
         private void LoadItems(bool loadIcons = true)
         {
-            MigrateDesktopEntries();
+            if (!_migrated)
+            {
+                _migrated = true;
+                MigrateDesktopEntries();
+            }
 
             _items.Clear();
+            _selectionAnchor = -1;
+            var metrics = CardMetrics.For(_data.IconSize);
 
             foreach (var item in _data.Items)
             {
                 if (string.IsNullOrWhiteSpace(item.Path)) continue;
 
                 var card = new DrawerItem(item.Path, iconCache: item.IconCache,
-                    metrics: CardMetrics.For(_data.IconSize));
+                    metrics: metrics, originalPath: item.OriginalPath);
 
                 var cached = IconMemory.Get(IconMemory.KeyFor(item.IconCache, item.Path));
                 if (cached != null) card.Icon = cached;
@@ -522,8 +580,9 @@ namespace Nook
                 _items.Add(card);
             }
 
-            _addTile.MetricsOverride(CardMetrics.For(_data.IconSize));
+            _addTile.MetricsOverride(metrics);
             _items.Add(_addTile);
+            _itemsDirty = false;
 
             UpdateLabels();
             if (loadIcons) _ = LoadIconsAsync();
@@ -568,7 +627,7 @@ namespace Nook
 
             await Task.Run(() =>
             {
-                var batch = new List<(DrawerItem item, ImageSource src)>(8);
+                var batch = new List<(DrawerItem item, ImageSource? src, bool missing, string? shellName)>(8);
 
                 void Flush()
                 {
@@ -576,40 +635,63 @@ namespace Nook
                     var copy = batch.ToArray();
                     batch.Clear();
 
-                    Application.Current?.Dispatcher.Invoke(() =>
+                    Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        foreach (var (item, src) in copy) item.Icon = src;
-                    });
+                        foreach (var (item, src, missing, shellName) in copy)
+                        {
+                            if (src != null) item.Icon = src;
+                            if (item.IsMissing != missing) item.IsMissing = missing;
+                            if (!string.IsNullOrEmpty(shellName)) item.Name = shellName;
+                        }
+                    }), DispatcherPriority.Background);
                 }
 
                 foreach (var item in snapshot)
                 {
-                    ImageSource? src;
+                    ImageSource? src = null;
+                    bool missing = false;
+                    string? shellName = null;
+
                     try
                     {
-                        string key = IconMemory.KeyFor(item.IconCachePath, item.Path);
-                        src = IconMemory.Get(key);
-
-                        if (src == null)
+                        bool isShell = ShellItem.IsShellPath(item.Path);
+                        if (isShell)
                         {
-                            // 1) 搬走前的快照最可靠；2) 解析快捷方式真实图标源；3) 退回 shell
-                            src = IconSnapshot.Load(item.IconCachePath);
+                            shellName = DrawerItem.ResolveAndCacheShellName(item.Path);
+                        }
+                        else
+                        {
+                            missing = !File.Exists(item.Path) && !Directory.Exists(item.Path);
+                        }
+
+                        if (item.Icon == null)
+                        {
+                            string key = IconMemory.KeyFor(item.IconCachePath, item.Path);
+                            src = IconMemory.Get(key);
 
                             if (src == null)
                             {
-                                misses++;
-                                string? source = ShortcutIcon.ResolveSource(item.Path);
-                                src = source != null
-                                    ? IconProvider.Get(source) ?? IconProvider.Get(item.Path)
-                                    : IconProvider.Get(item.Path);
-                            }
+                                // 1) 搬走前的快照最可靠；2) 解析快捷方式真实图标源；3) 退回 shell
+                                src = IconSnapshot.Load(item.IconCachePath);
 
-                            IconMemory.Put(key, src);
+                                if (src == null)
+                                {
+                                    misses++;
+                                    string? source = ShortcutIcon.ResolveSource(item.Path);
+                                    src = source != null
+                                        ? IconProvider.Get(source) ?? IconProvider.Get(item.Path)
+                                        : IconProvider.Get(item.Path);
+                                }
+
+                                IconMemory.Put(key, src);
+                            }
                         }
                     }
                     catch { src = null; }
 
-                    if (src != null) batch.Add((item, src));
+                    if (src != null || missing != item.IsMissing || !string.IsNullOrEmpty(shellName))
+                        batch.Add((item, src, missing, shellName));
+
                     if (batch.Count >= 8) Flush();
                 }
 
@@ -693,7 +775,14 @@ namespace Nook
 
             if (target != null)
             {
-                ItemStore.MoveBack(target);
+                if (!ItemStore.MoveBack(target))
+                {
+                    MessageBox.Show(this,
+                        $"「{item.Name}」无法还原回原位置（文件可能正在使用或被占用）。\n\n为避免文件丢失，它已继续保留在抽屉里。关闭占用程序后再试。",
+                        "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
                 IconSnapshot.Delete(target.IconCache);
                 _data.Items.Remove(target);
             }
@@ -727,7 +816,15 @@ namespace Nook
             if (target == null) return;
 
             // 还原 = 文件搬回桌面 + 条目离开抽屉。留着条目会被自动迁移再次搬回来。
-            ItemStore.MoveBack(target);
+            if (!ItemStore.MoveBack(target))
+            {
+                MessageBox.Show(this,
+                    $"「{item.Name}」无法还原到桌面（文件可能正在使用或被占用）。\n\n为避免文件丢失，它已继续保留在抽屉里。关闭占用程序后再试。",
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            IconSnapshot.Delete(target.IconCache);
             _data.Items.Remove(target);
 
             Log.Write($"restore to desktop: {target.Path}");
@@ -788,26 +885,46 @@ namespace Nook
             LoadItems();
         }
 
-        public void ReloadIcons() => LoadItems();
+        public void ReloadIcons()
+        {
+            _itemsDirty = true;
+            if (_expanded) LoadItems();
+        }
 
         private void RestoreAllInDrawer()
         {
             int restored = 0;
+            var stuck = new List<string>();
 
             foreach (var entry in _data.Items.ToArray())
             {
                 if (string.IsNullOrEmpty(entry.OriginalPath)) continue;
 
-                ItemStore.MoveBack(entry);
+                if (!ItemStore.MoveBack(entry))
+                {
+                    stuck.Add(Path.GetFileName(entry.Path));
+                    continue;
+                }
+
+                IconSnapshot.Delete(entry.IconCache);
                 _data.Items.Remove(entry);
                 restored++;
             }
 
-            if (restored == 0) return;
+            if (restored > 0)
+            {
+                Log.Write($"restore all: {restored} item(s) from {_data.Name}");
+                _manager.Save();
+                LoadItems();
+            }
 
-            Log.Write($"restore all: {restored} item(s) from {_data.Name}");
-            _manager.Save();
-            LoadItems();
+            if (stuck.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "以下项目无法还原到桌面（文件可能正在使用或被占用），已保留在抽屉中以免丢失：\n\n"
+                    + string.Join("\n", stuck),
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private void TakeAllFromDesktop()
@@ -848,6 +965,7 @@ namespace Nook
 
             menu.Items.Add(NewItem("重命名", BeginRename));
             menu.Items.Add(NewItem("添加程序…", AddViaDialog));
+            menu.Items.Add(NewItem("从桌面批量收纳…", () => _manager.ShowImportWindow(_data)));
             menu.Items.Add(new Separator { Style = (Style)FindResource("NookSeparator") });
             menu.Items.Add(NewItem("新建抽屉", () => _manager.CreateDrawer()));
             menu.Items.Add(PinItem());
@@ -864,6 +982,7 @@ namespace Nook
             var menu = NewMenu();
             menu.Items.Add(NewItem("重命名", BeginRename));
             menu.Items.Add(NewItem("添加程序…", AddViaDialog));
+            menu.Items.Add(NewItem("从桌面批量收纳…", () => _manager.ShowImportWindow(_data)));
             menu.Items.Add(new Separator { Style = (Style)FindResource("NookSeparator") });
             int index = _manager.State.Drawers.IndexOf(_data);
             int total = _manager.State.Drawers.Count;
@@ -949,7 +1068,135 @@ namespace Nook
                 _manager.DeleteDrawer(_data);
         }
 
-        // ==================== 交互：卡片 ====================
+        // ==================== 交互：卡片 & 键盘 ====================
+
+        private List<DrawerItem> SelectedItems() =>
+            _items.Where(i => !i.IsAddTile && i.IsSelected).ToList();
+
+        private void ClearSelection()
+        {
+            foreach (var i in _items) i.IsSelected = false;
+            _selectionAnchor = -1;
+        }
+
+        private void SelectOnly(DrawerItem item)
+        {
+            for (int idx = 0; idx < _items.Count; idx++)
+                _items[idx].IsSelected = ReferenceEquals(_items[idx], item);
+            _selectionAnchor = _items.IndexOf(item);
+        }
+
+        private void SelectRange(int from, int to)
+        {
+            int max = _items.Count - 1;
+            if (max >= 0 && _items[max].IsAddTile) max--;
+            if (max < 0) return;
+
+            int lo = Math.Clamp(Math.Min(from, to), 0, max);
+            int hi = Math.Clamp(Math.Max(from, to), 0, max);
+
+            for (int idx = 0; idx < _items.Count; idx++)
+                _items[idx].IsSelected = !(_items[idx].IsAddTile) && idx >= lo && idx <= hi;
+        }
+
+        private void BringItemIntoView(int index)
+        {
+            if (index < 0 || index >= _items.Count) return;
+            if (ItemsHost.ItemContainerGenerator.ContainerFromIndex(index) is FrameworkElement fe)
+                fe.BringIntoView();
+        }
+
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (!_expanded || _renaming) return;
+
+            int count = _items.Count - (_items.Count > 0 && _items[^1].IsAddTile ? 1 : 0);
+
+            if (e.Key == Key.Escape)
+            {
+                if (SelectedItems().Count > 1)
+                {
+                    ClearSelection();
+                }
+                else
+                {
+                    _ = CollapseAsync("esc");
+                }
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == Key.A && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            {
+                for (int i = 0; i < count; i++) _items[i].IsSelected = true;
+                if (count > 0) _selectionAnchor = 0;
+                e.Handled = true;
+                return;
+            }
+
+            if (count <= 0) return;
+
+            if (e.Key == Key.Enter)
+            {
+                var sel = SelectedItems();
+                if (sel.Count > 0)
+                {
+                    OpenItems(sel);
+                    e.Handled = true;
+                }
+                return;
+            }
+
+            if (e.Key == Key.Delete)
+            {
+                var sel = SelectedItems();
+                if (sel.Count > 0)
+                {
+                    RemoveItems(sel);
+                    e.Handled = true;
+                }
+                return;
+            }
+
+            int delta = e.Key switch
+            {
+                Key.Left => -1,
+                Key.Right => 1,
+                Key.Up => -6,
+                Key.Down => 6,
+                Key.Home => int.MinValue,
+                Key.End => int.MaxValue,
+                _ => 0
+            };
+
+            if (delta == 0) return;
+
+            int current = -1;
+            for (int i = count - 1; i >= 0; i--)
+            {
+                if (_items[i].IsSelected) { current = i; break; }
+            }
+
+            int next = delta switch
+            {
+                int.MinValue => 0,
+                int.MaxValue => count - 1,
+                _ => current < 0 ? 0 : Math.Clamp(current + delta, 0, count - 1)
+            };
+
+            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            if (shift && _selectionAnchor >= 0)
+            {
+                SelectRange(_selectionAnchor, next);
+            }
+            else
+            {
+                SelectOnly(_items[next]);
+            }
+
+            BringItemIntoView(next);
+            e.Handled = true;
+        }
 
         private void Card_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
@@ -971,9 +1218,33 @@ namespace Nook
                 return;
             }
 
-            SelectOnly(item);
+            int idx = _items.IndexOf(item);
+            bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            _deferSingleSelect = null;
+
+            if (shift && _selectionAnchor >= 0 && idx >= 0)
+            {
+                SelectRange(_selectionAnchor, idx);
+            }
+            else if (ctrl)
+            {
+                item.IsSelected = !item.IsSelected;
+                if (idx >= 0) _selectionAnchor = idx;
+            }
+            else if (item.IsSelected && SelectedItems().Count > 1)
+            {
+                // 点在已多选的卡片上：先保留多选以便直接批量拖动，松手没拖再切单选
+                _deferSingleSelect = item;
+            }
+            else
+            {
+                SelectOnly(item);
+            }
+
             _dragCandidate = item;
             _dragStart = e.GetPosition(this);
+            Focus();
             e.Handled = true;
         }
 
@@ -986,19 +1257,25 @@ namespace Nook
 
             var item = _dragCandidate;
             _dragCandidate = null;
+            _deferSingleSelect = null;
 
             int index = _items.IndexOf(item);
             if (index < 0) return;
+
+            var batch = (item.IsSelected ? SelectedItems() : new List<DrawerItem> { item });
+            if (batch.Count == 0) batch.Add(item);
+            string[] dragPaths = batch.Select(x => x.Path).ToArray();
 
             _draggingOut = true;
             _internalDrop = false;
             DropHint.Visibility = Visibility.Collapsed;
 
             var data = new DataObject();
-            data.SetData(ItemFormat, index);
+            if (batch.Count == 1) data.SetData(ItemFormat, index);
             data.SetData(DragDrawerFormat, _data.Id);
             data.SetData(DragPathFormat, item.Path);
-            data.SetData(DataFormats.FileDrop, new[] { item.Path });
+            data.SetData(DragPathsFormat, dragPaths);
+            data.SetData(DataFormats.FileDrop, dragPaths);
 
             DragDropEffects effect = DragDropEffects.None;
             try
@@ -1015,60 +1292,225 @@ namespace Nook
             }
 
             // 拖到抽屉外面并且真的被"移动"走了 → 条目离开抽屉，保持一一对应
-            if (!_internalDrop && effect == DragDropEffects.Move &&
-                !_manager.WasMovedToAnotherDrawer(item.Path))
+            if (!_internalDrop && effect == DragDropEffects.Move)
             {
-                var tracked = _data.Items.FirstOrDefault(
-                    i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
-
-                if (tracked != null)
+                int removed = 0;
+                foreach (string dragPath in dragPaths)
                 {
-                    _data.Items.Remove(tracked);
-                    Log.Write($"dragged out: {tracked.Path}");
+                    if (_manager.WasMovedToAnotherDrawer(dragPath)) continue;
+
+                    var tracked = _data.Items.FirstOrDefault(
+                        i => string.Equals(i.Path, dragPath, StringComparison.OrdinalIgnoreCase));
+
+                    if (tracked != null)
+                    {
+                        IconSnapshot.Delete(tracked.IconCache);
+                        _data.Items.Remove(tracked);
+                        Log.Write($"dragged out: {tracked.Path}");
+                        removed++;
+                    }
+                }
+
+                if (removed > 0)
+                {
                     _manager.Save();
                     LoadItems();
                 }
             }
         }
 
-        private void Card_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => _dragCandidate = null;
+        private void Card_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            _dragCandidate = null;
+            if (_deferSingleSelect != null)
+            {
+                SelectOnly(_deferSingleSelect);
+                _deferSingleSelect = null;
+            }
+        }
 
         private void Card_MouseRightButtonDown(object sender, MouseButtonEventArgs e)
         {
             if (sender is not FrameworkElement fe || fe.DataContext is not DrawerItem item) return;
             if (item.IsAddTile) { e.Handled = true; return; }
 
-            SelectOnly(item);
+            if (!item.IsSelected) SelectOnly(item);
 
+            var selected = SelectedItems();
             var menu = NewMenu();
-            menu.Items.Add(NewItem("打开", () => OpenItem(item)));
 
-            if (!ShellItem.IsShellPath(item.Path))
-                menu.Items.Add(NewItem("在资源管理器中显示", () => RevealItem(item)));
+            if (selected.Count > 1)
+            {
+                menu.Items.Add(NewItem($"打开选中的 {selected.Count} 项", () => OpenItems(selected)));
 
-            var entryData = _data.Items.FirstOrDefault(
-                i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+                bool anyMovedIn = selected.Any(s =>
+                {
+                    var ed = _data.Items.FirstOrDefault(i => string.Equals(i.Path, s.Path, StringComparison.OrdinalIgnoreCase));
+                    return ed != null && !string.IsNullOrEmpty(ed.OriginalPath);
+                });
+                bool anyOnDesktop = selected.Any(s =>
+                {
+                    var ed = _data.Items.FirstOrDefault(i => string.Equals(i.Path, s.Path, StringComparison.OrdinalIgnoreCase));
+                    return ed != null && string.IsNullOrEmpty(ed.OriginalPath) && DesktopIcon.IsOnDesktop(ed.Path);
+                });
 
-            if (entryData != null && !string.IsNullOrEmpty(entryData.OriginalPath))
-                menu.Items.Add(NewItem("还原到桌面（移出抽屉）", () => RestoreToDesktop(item)));
-            else if (DesktopIcon.IsOnDesktop(item.Path))
-                menu.Items.Add(NewItem("从桌面收进抽屉", () => TakeInFromDesktop(item)));
+                if (anyMovedIn)
+                    menu.Items.Add(NewItem($"将选中的 {selected.Count} 项还原到桌面", () => RestoreItemsToDesktop(selected)));
+                if (anyOnDesktop)
+                    menu.Items.Add(NewItem("将选中项从桌面收进抽屉", () => TakeItemsFromDesktop(selected)));
 
-            menu.Items.Add(new Separator { Style = (Style)FindResource("NookSeparator") });
-            menu.Items.Add(NewItem("重新抓取图标", () => RecaptureIcon(item)));
-            menu.Items.Add(NewItem("从抽屉移除", () => RemoveItem(item)));
+                menu.Items.Add(new Separator { Style = (Style)FindResource("NookSeparator") });
+                menu.Items.Add(NewItem($"从抽屉移除选中的 {selected.Count} 项", () => RemoveItems(selected)));
+            }
+            else
+            {
+                menu.Items.Add(NewItem("打开", () => OpenItem(item)));
+
+                if (CanRunAsAdmin(item.Path))
+                    menu.Items.Add(NewItem("以管理员身份运行", () => OpenItem(item, asAdmin: true)));
+
+                if (!ShellItem.IsShellPath(item.Path))
+                    menu.Items.Add(NewItem("在资源管理器中显示", () => RevealItem(item)));
+
+                var entryData = _data.Items.FirstOrDefault(
+                    i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+
+                if (entryData != null && !string.IsNullOrEmpty(entryData.OriginalPath))
+                    menu.Items.Add(NewItem("还原到桌面（移出抽屉）", () => RestoreToDesktop(item)));
+                else if (DesktopIcon.IsOnDesktop(item.Path))
+                    menu.Items.Add(NewItem("从桌面收进抽屉", () => TakeInFromDesktop(item)));
+
+                menu.Items.Add(new Separator { Style = (Style)FindResource("NookSeparator") });
+                menu.Items.Add(NewItem("重新抓取图标", () => RecaptureIcon(item)));
+                menu.Items.Add(NewItem("从抽屉移除", () => RemoveItem(item)));
+            }
 
             menu.PlacementTarget = fe;
             ShowMenu(menu);
             e.Handled = true;
         }
 
-        private void SelectOnly(DrawerItem item)
+        private static bool CanRunAsAdmin(string path)
         {
-            foreach (var i in _items) i.IsSelected = ReferenceEquals(i, item);
+            if (ShellItem.IsShellPath(path)) return false;
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            return ext is ".exe" or ".lnk" or ".bat" or ".cmd" or ".msi" or ".ps1";
         }
 
-        private void OpenItem(DrawerItem item)
+        private void OpenItems(IEnumerable<DrawerItem> items)
+        {
+            bool any = false;
+            foreach (var item in items)
+            {
+                if (item.IsAddTile) continue;
+                OpenItem(item, collapseAfter: false);
+                any = true;
+            }
+
+            if (any && !_data.Pinned) _ = CollapseAsync();
+        }
+
+        private void RemoveItems(IEnumerable<DrawerItem> items)
+        {
+            int removed = 0;
+            var stuck = new List<string>();
+
+            foreach (var item in items.ToArray())
+            {
+                if (item.IsAddTile) continue;
+                var target = _data.Items.FirstOrDefault(
+                    i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+                if (target == null) continue;
+
+                if (!ItemStore.MoveBack(target))
+                {
+                    stuck.Add(item.Name);
+                    continue;
+                }
+
+                IconSnapshot.Delete(target.IconCache);
+                _data.Items.Remove(target);
+                removed++;
+            }
+
+            if (removed > 0)
+            {
+                _manager.Save();
+                LoadItems();
+            }
+
+            if (stuck.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "以下项目无法还原回原位置（文件可能正在使用或被占用），已保留在抽屉中以免丢失：\n\n"
+                    + string.Join("\n", stuck),
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void RestoreItemsToDesktop(IEnumerable<DrawerItem> items)
+        {
+            int restored = 0;
+            var stuck = new List<string>();
+
+            foreach (var item in items.ToArray())
+            {
+                var target = _data.Items.FirstOrDefault(
+                    i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+                if (target == null || string.IsNullOrEmpty(target.OriginalPath)) continue;
+
+                if (!ItemStore.MoveBack(target))
+                {
+                    stuck.Add(item.Name);
+                    continue;
+                }
+
+                IconSnapshot.Delete(target.IconCache);
+                _data.Items.Remove(target);
+                restored++;
+            }
+
+            if (restored > 0)
+            {
+                _manager.Save();
+                LoadItems();
+            }
+
+            if (stuck.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "以下项目无法还原到桌面（文件可能正在使用或被占用），已保留在抽屉中以免丢失：\n\n"
+                    + string.Join("\n", stuck),
+                    "Nook", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void TakeItemsFromDesktop(IEnumerable<DrawerItem> items)
+        {
+            int moved = 0;
+            foreach (var item in items.ToArray())
+            {
+                var target = _data.Items.FirstOrDefault(
+                    i => string.Equals(i.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+                if (target == null || !string.IsNullOrEmpty(target.OriginalPath)) continue;
+                if (!DesktopIcon.IsOnDesktop(target.Path)) continue;
+
+                if (ItemStore.TryMoveIn(target.Path, _data.Id, out string stored))
+                {
+                    target.OriginalPath = target.Path;
+                    target.Path = stored;
+                    moved++;
+                }
+            }
+
+            if (moved > 0)
+            {
+                _manager.Save();
+                LoadItems();
+            }
+        }
+
+        private void OpenItem(DrawerItem item, bool asAdmin = false, bool collapseAfter = true)
         {
             if (item.IsAddTile) { AddViaDialog(); return; }
 
@@ -1084,20 +1526,23 @@ namespace Nook
                 }
                 else
                 {
-                    var proc = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-                    Log.Write($"open: {item.Name} | {ext} | " +
+                    var psi = new ProcessStartInfo(path) { UseShellExecute = true };
+                    if (asAdmin) psi.Verb = "runas";
+
+                    var proc = Process.Start(psi);
+                    Log.Write($"open{(asAdmin ? " [admin]" : "")}: {item.Name} | {ext} | " +
                               (proc != null ? $"pid={proc.Id}" : "无进程句柄"));
 
                     // 有的程序会"启动即退出"（缺依赖、需要提权被拒、重复实例），这里抓出来
                     if (proc != null) _ = WatchLaunch(proc, item.Name, path);
                 }
 
-                _ = CollapseAsync();
+                if (collapseAfter && !_data.Pinned) _ = CollapseAsync();
             }
             catch (Exception ex)
             {
                 Log.Write($"open FAILED: {item.Name} | {ext} | {path} | {ex.GetType().Name}: {ex.Message}");
-                TryFallback(item, path, ext);
+                if (!asAdmin) TryFallback(item, path, ext);
             }
         }
 

@@ -19,6 +19,7 @@
         TextOptions.TextRenderingMode="Grayscale">
 
     <Grid x:Name="RootGrid" Background="Transparent"
+          MouseLeftButtonDown="RootGrid_MouseLeftButtonDown"
           MouseRightButtonDown="Panel_MouseRightButtonDown">
 
         <Border x:Name="GlassShell" CornerRadius="24" Background="Transparent">
@@ -40,7 +41,8 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent">
+            <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent"
+                  MouseLeftButtonDown="HeaderBar_MouseLeftButtonDown">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
@@ -95,7 +97,8 @@
 
             <ScrollViewer x:Name="ItemsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled" Margin="0,2,0,10"
-                          Padding="16,0,8,0" Focusable="False">
+                          Padding="16,0,8,0" Focusable="False"
+                          ScrollChanged="ItemsScroll_ScrollChanged">
                 <ScrollViewer.Resources>
                     <Style TargetType="ScrollBar" BasedOn="{StaticResource SlimScrollBar}" />
                 </ScrollViewer.Resources>
@@ -115,6 +118,8 @@
                                     CornerRadius="{Binding Metrics.Radius}"
                                     Background="Transparent" BorderThickness="1" BorderBrush="Transparent"
                                     Cursor="Hand"
+                                    ToolTip="{Binding FullTip}"
+                                    ToolTipService.InitialShowDelay="450"
                                     MouseLeftButtonDown="Card_MouseLeftButtonDown"
                                     MouseMove="Card_MouseMove"
                                     MouseLeftButtonUp="Card_MouseLeftButtonUp"

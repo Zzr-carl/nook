@@ -13,10 +13,19 @@ namespace Nook
     /// </summary>
     internal static class IconSnapshot
     {
+        public static string Root => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Nook", "icons");
+
         public static string PathFor(string drawerId, string key)
         {
+            string safeDrawer = string.Concat(drawerId.Split(Path.GetInvalidFileNameChars()));
+            if (string.IsNullOrEmpty(safeDrawer)) safeDrawer = "default";
+
+            string dir = Path.Combine(Root, safeDrawer);
+            Directory.CreateDirectory(dir);
+
             string hash = Hash(key);
-            return Path.Combine(ItemStore.FolderFor(drawerId, key), $"icon_{hash}.png");
+            return Path.Combine(dir, $"icon_{hash}.png");
         }
 
         /// <summary>抓取并落盘。失败返回 null，调用方退回实时解析。</summary>

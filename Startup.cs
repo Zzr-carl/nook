@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Security;
 using System.Security.Principal;
 
 namespace Nook
@@ -37,7 +38,7 @@ namespace Nook
                     string exe = Environment.ProcessPath ?? "";
                     if (exe.Length == 0) return false;
                     folder.GetType().InvokeMember("RegisterTask", BindingFlags.InvokeMethod, null,
-                        folder, new object[] { TaskName, TaskXml(exe), 6, null, null, 3 });
+                        folder, new object?[] { TaskName, TaskXml(exe), 6, null, null, 3 });
                 }
                 else
                 {
@@ -71,8 +72,9 @@ namespace Nook
         private static string TaskXml(string exe)
         {
             var who = WindowsIdentity.GetCurrent();
-            string sid = who.User?.Value ?? "";
-            string user = who.Name;
+            string sid = SecurityElement.Escape(who.User?.Value ?? "") ?? "";
+            string user = SecurityElement.Escape(who.Name) ?? "";
+            string escapedExe = SecurityElement.Escape(exe) ?? "";
 
             return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" +
                 "<Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
@@ -85,7 +87,7 @@ namespace Nook
                 "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" +
                 "<StartWhenAvailable>true</StartWhenAvailable></Settings>" +
                 $"<Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>" +
-                $"<Actions Context=\"Author\"><Exec><Command>{exe}</Command></Exec></Actions>" +
+                $"<Actions Context=\"Author\"><Exec><Command>{escapedExe}</Command></Exec></Actions>" +
                 "</Task>";
         }
     }

@@ -17,9 +17,11 @@ namespace Nook
     {
         public static BitmapSource? Capture(int x, int y, int w, int h) => Capture(x, y, w, h, out _);
 
-        public static BitmapSource? Capture(int x, int y, int w, int h, out int signature)
+        public static BitmapSource? Capture(
+            int x, int y, int w, int h, out int signature,
+            int previousSignature = 0, bool hasPrevious = false)
         {
-            signature = 0;
+            signature = previousSignature;
             if (w <= 0 || h <= 0) return null;
 
             try
@@ -30,51 +32,71 @@ namespace Nook
                     g.CopyFromScreen(x, y, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
                 }
 
-                // 缩小 → 模糊 → 放大，等价于一次大半径高斯，但快几十倍
-                int sw = Math.Max(1, w / 6);
-                int sh = Math.Max(1, h / 6);
+                // 缩小 → 采样判重 → 模糊 → 直接交由 WPF GPU 缩放，免去 CPU 放大和 LOH 大对象分配
+                int sw = Math.Max(1, w / 5);
+                int sh = Math.Max(1, h / 5);
 
                 using var small = new Bitmap(sw, sh, DPixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(small))
                 {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
                     g.DrawImage(full, new Rectangle(0, 0, sw, sh));
                 }
 
-                // 全黑说明这次没抓到真实画面（窗口排除截屏时可能出现），交给上层保留旧图
-                long sum = 0;
-                int samples = 0;
+                // 一次 LockBits 扫描算指纹 + 检全黑，避免 GetPixel 逐像素加锁
+                (int sig, bool allZero) = ComputeSignature(small);
 
-                for (int sy = 0; sy < sh; sy += 3)
-                    for (int sx = 0; sx < sw; sx += 3)
-                    {
-                        var c = small.GetPixel(sx, sy);
-                        sum += c.R + c.G + c.B;
-                        samples++;
-                    }
+                // 排除截屏失败时桌面区域会返纯零黑帧；只在已有旧图时忽略它，不误伤深色壁纸
+                if (allZero && hasPrevious) return null;
 
-                if (samples > 0 && sum / (3.0 * samples) < 8) return null;
+                signature = sig;
 
-                // 顺便算个指纹：画面没变就不用重新贴背景
-                signature = (int)(sum % int.MaxValue) ^ (samples * 31);
+                // 画面没变直接短路，省掉模糊、去饱和与位图分配
+                if (hasPrevious && signature == previousSignature) return null;
 
                 Blur(small, 7, 3);
                 Desaturate(small, 0.18f);
 
-                using var back = new Bitmap(w, h, DPixelFormat.Format32bppArgb);
-                using (var g = Graphics.FromImage(back))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.DrawImage(small, new Rectangle(0, 0, w, h));
-                }
-
-                return ToSource(back);
+                return ToSource(small);
             }
             catch
             {
                 return null;
+            }
+        }
+
+        private static unsafe (int signature, bool allZero) ComputeSignature(Bitmap bmp)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, DPixelFormat.Format32bppArgb);
+            try
+            {
+                byte* scan0 = (byte*)data.Scan0;
+                int stride = data.Stride;
+                uint hash = 2166136261u;
+                bool allZero = true;
+
+                for (int y = 0; y < h; y += 3)
+                {
+                    byte* row = scan0 + y * stride;
+                    for (int x = 0; x < w; x += 3)
+                    {
+                        byte* px = row + x * 4;
+                        byte b = px[0], g = px[1], r = px[2];
+                        if ((r | g | b) != 0) allZero = false;
+
+                        hash ^= b; hash *= 16777619u;
+                        hash ^= g; hash *= 16777619u;
+                        hash ^= r; hash *= 16777619u;
+                    }
+                }
+
+                return (unchecked((int)hash), allZero);
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
             }
         }
 

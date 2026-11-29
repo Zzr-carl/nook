@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace Nook
 {
@@ -59,28 +60,51 @@ namespace Nook
             var shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null) return null;
 
-            dynamic shell = Activator.CreateInstance(shellType)!;
-            dynamic link = shell.CreateShortcut(path);
-
-            string iconLocation = (string)link.IconLocation;
-            if (!string.IsNullOrWhiteSpace(iconLocation))
+            object? shellObj = null;
+            object? linkObj = null;
+            try
             {
-                string candidate = iconLocation.Split(',')[0].Trim().Trim('"');
-                if (candidate.Length > 0)
+                shellObj = Activator.CreateInstance(shellType);
+                if (shellObj == null) return null;
+
+                dynamic shell = shellObj;
+                linkObj = shell.CreateShortcut(path);
+                if (linkObj == null) return null;
+
+                dynamic link = linkObj;
+
+                string iconLocation = (string)link.IconLocation;
+                if (!string.IsNullOrWhiteSpace(iconLocation))
                 {
-                    candidate = Environment.ExpandEnvironmentVariables(candidate);
-                    if (File.Exists(candidate)) return candidate;
+                    string candidate = iconLocation.Split(',')[0].Trim().Trim('"');
+                    if (candidate.Length > 0)
+                    {
+                        candidate = Environment.ExpandEnvironmentVariables(candidate);
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+
+                string target = (string)link.TargetPath;
+                if (!string.IsNullOrWhiteSpace(target))
+                {
+                    target = Environment.ExpandEnvironmentVariables(target);
+                    if (File.Exists(target)) return target;
+                }
+
+                return null;
+            }
+            finally
+            {
+                if (linkObj != null && Marshal.IsComObject(linkObj))
+                {
+                    try { Marshal.ReleaseComObject(linkObj); } catch { }
+                }
+
+                if (shellObj != null && Marshal.IsComObject(shellObj))
+                {
+                    try { Marshal.ReleaseComObject(shellObj); } catch { }
                 }
             }
-
-            string target = (string)link.TargetPath;
-            if (!string.IsNullOrWhiteSpace(target))
-            {
-                target = Environment.ExpandEnvironmentVariables(target);
-                if (File.Exists(target)) return target;
-            }
-
-            return null;
         }
     }
 }

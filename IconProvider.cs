@@ -13,6 +13,7 @@ namespace Nook
     internal static class IconProvider
     {
         private static readonly Dictionary<string, (long stamp, BitmapSource? img)> Cache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly object CacheGate = new();
 
         public static BitmapSource? Get(string path)
         {
@@ -30,16 +31,25 @@ namespace Nook
             }
             catch { }
 
-            if (Cache.TryGetValue(path, out var hit) && hit.stamp == stamp && hit.img != null)
-                return hit.img;
+            lock (CacheGate)
+            {
+                if (Cache.TryGetValue(path, out var hit) && hit.stamp == stamp && hit.img != null)
+                    return hit.img;
+            }
 
             BitmapSource? img = TryLoadImageFile(path) ?? TryShellImage(path) ?? TryLegacyIcon(path);
 
-            Cache[path] = (stamp, img);
+            lock (CacheGate)
+            {
+                Cache[path] = (stamp, img);
+            }
             return img;
         }
 
-        public static void ClearCache() => Cache.Clear();
+        public static void ClearCache()
+        {
+            lock (CacheGate) Cache.Clear();
+        }
 
         /// <summary>
         /// 把位图复制成不带解码器背书的纯 BitmapSource。
@@ -94,6 +104,15 @@ namespace Nook
                 foreach (var f in decoder.Frames)
                 {
                     if (f.PixelWidth * f.PixelHeight > best.PixelWidth * best.PixelHeight) best = f;
+                }
+
+                // 大图（如桌面照片/壁纸）按比例缩到 128px 以内，避免几十 MB 内存峰值与大 PNG 快照
+                const double MaxSide = 128.0;
+                int maxDim = Math.Max(best.PixelWidth, best.PixelHeight);
+                if (maxDim > MaxSide)
+                {
+                    double scale = MaxSide / maxDim;
+                    best = new TransformedBitmap(best, new ScaleTransform(scale, scale));
                 }
 
                 best.Freeze();

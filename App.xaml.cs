@@ -528,8 +528,10 @@ namespace Nook
 
         protected override void OnExit(ExitEventArgs e)
         {
+            _manager?.Dispose();
             _tray?.Dispose();
             _mutex?.Dispose();
+            Log.Flush();
             base.OnExit(e);
         }
     }

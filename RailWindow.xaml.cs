@@ -1,18 +1,22 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Input;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using Drawing = System.Drawing;
 
 namespace Nook
 {
     /// <summary>
-    /// 顶部边缘轨。平时藏在屏幕外，鼠标推到最顶边才滑下来。
-    /// 悬停某根刻度 320ms 展开对应抽屉；鼠标离开面板就收回。
+    /// 顶部边缘轨。平时藏在屏幕外，鼠标推到任意显示器最顶边才滑下来。
+    /// 悬停某根刻度展开对应抽屉；鼠标离开面板就收回。
     /// </summary>
     public partial class RailWindow : Window
     {
@@ -24,16 +28,20 @@ namespace Nook
         private const int AwayCloseMs = 420;
         private const int HideRailMs = 900;
 
+        private static readonly SolidColorBrush TickIdleBrush = CreateFrozenBrush(Color.FromArgb(0x38, 0xF4, 0xF5, 0xF7));
+        private SolidColorBrush _tickActiveBrush = CreateFrozenBrush(App.AccentColor);
+        private DropShadowEffect _tickGlowEffect = CreateFrozenGlow(App.AccentColor);
+
         private readonly DrawerManager _manager;
         private readonly DispatcherTimer _poll;
         private readonly FullscreenWatcher _fullscreen;
         private readonly List<Border> _ticks = new();
 
+        private MonitorMetrics _monitor;
         private bool _revealed;
         private int _hoverIndex = -1;
         private int _openIndex = -1;
         private DateTime _hoverSince;
-        private DateTime _awaySince = DateTime.MinValue;
         private DateTime _leaveSince = DateTime.MinValue;
         private DateTime _peekFrom = DateTime.MinValue;
         private bool _externalDrag;
@@ -41,7 +49,7 @@ namespace Nook
         /// <summary>收起后短暂别再响应顶边唤出，否则滑出动画里会被再次叫出，来回抽。</summary>
         private DateTime _suppressPeekUntil = DateTime.MinValue;
         private bool _leftWasDown;
-        private System.Windows.Point _outsidePressAt;
+        private Drawing.Point _outsidePressAtPx;
         private DateTime _outsidePressTime = DateTime.MinValue;
         private DateTime _graceUntil = DateTime.MinValue;
 
@@ -59,24 +67,29 @@ namespace Nook
         public RailWindow(DrawerManager manager)
         {
             _manager = manager;
+            _monitor = MonitorHelper.Primary();
             InitializeComponent();
+            RebuildAccentBrushes();
 
-            _fullscreen = new FullscreenWatcher();
+            _fullscreen = new FullscreenWatcher { TargetMonitor = _monitor.Handle };
             _fullscreen.Changed += mode => Dispatcher.BeginInvoke(
                 new Action(() =>
                 {
                     if (mode == Occlusion.None) return;
 
-                    // 刚切到"顶部被占"时先把东西收干净；之后靠上面的 peek 逻辑临时叫出
+                    // 刚切到"顶部被占"时先把东西收干净；全屏游戏连固定面板一并让位
                     HideRail(true);
                     HideHint();
-                    ClosePanelNow();
+                    if (mode == Occlusion.Fullscreen) _manager.CloseAllExpandedPanels();
+                    else ClosePanelNow();
                 }));
 
             _poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(55) };
             _poll.Tick += (_, _) => Poll();
 
             Loaded += (_, _) => { Rebuild(); PlaceHidden(); _poll.Start(); Reveal(); };
+            Closed += (_, _) => Cleanup();
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
             AllowDrop = true;
             DragOver += Rail_DragOver;
@@ -95,17 +108,82 @@ namespace Nook
             SourceInitialized += (_, _) => WindowStyleHelper.HideFromAltTab(this);
         }
 
-        private Rect Work => SystemParameters.WorkArea;
+        public void Cleanup()
+        {
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _poll.Stop();
+            _fullscreen.Dispose();
+        }
+
+        private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _monitor = MonitorHelper.Primary();
+                _fullscreen.TargetMonitor = _monitor.Handle;
+                ClosePanelNow();
+                HideHint();
+                PlaceOnMonitor(_monitor, _revealed);
+                Log.Write("display settings changed: re-anchored rail");
+            }));
+        }
+
+        private static SolidColorBrush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        private static DropShadowEffect CreateFrozenGlow(Color c)
+        {
+            var fx = new DropShadowEffect
+            {
+                Color = c,
+                BlurRadius = 14,
+                ShadowDepth = 0,
+                Opacity = 0.55
+            };
+            fx.Freeze();
+            return fx;
+        }
+
+        private void RebuildAccentBrushes()
+        {
+            _tickActiveBrush = CreateFrozenBrush(App.AccentColor);
+            _tickGlowEffect = CreateFrozenGlow(App.AccentColor);
+        }
+
+        private Rect Work => _monitor.WorkDip;
 
         private double RailWidth => LeftPad * 2 + _ticks.Count * SlotWidth;
 
         // ==================== 位置 ====================
 
-        private void PlaceHidden()
+        private void PlaceOnMonitor(MonitorMetrics mon, bool revealed)
         {
-            Width = RailWidth;
-            Left = Work.Left + (Work.Width - RailWidth) / 2;
-            Top = Work.Top - BarHeight;
+            _monitor = mon;
+            _fullscreen.TargetMonitor = mon.Handle;
+
+            double w = RailWidth;
+            int targetLeftPx = (int)Math.Round(mon.WorkPx.Left + (mon.WorkPx.Width - w * mon.ScaleX) / 2.0);
+            int targetTopPx = (int)Math.Round(revealed ? mon.WorkPx.Top : mon.WorkPx.Top - BarHeight * mon.ScaleY);
+
+            // 先通过物理坐标切屏触发 PerMonitorV2 DPI 更新，再写 DIP 尺寸位置
+            MonitorHelper.MoveWindowToPx(this, targetLeftPx, targetTopPx);
+
+            Width = w;
+            Height = BarHeight;
+            Left = mon.WorkDip.Left + (mon.WorkDip.Width - w) / 2.0;
+            Top = revealed ? mon.WorkDip.Top : mon.WorkDip.Top - BarHeight;
+        }
+
+        private void PlaceHidden() => PlaceOnMonitor(_monitor, false);
+
+        private void SwitchMonitorIfNeeded(MonitorMetrics mon)
+        {
+            if (mon.Handle == _monitor.Handle) return;
+            PlaceOnMonitor(mon, _revealed);
         }
 
         private void Reveal()
@@ -150,7 +228,11 @@ namespace Nook
         // ==================== 刻度 ====================
 
         /// <summary>换色后重刷刻度高亮，让当前悬停的刻度立刻换上新色。</summary>
-        public void RefreshAccent() => Highlight(_hoverIndex);
+        public void RefreshAccent()
+        {
+            RebuildAccentBrushes();
+            Highlight(_hoverIndex);
+        }
 
         public void Rebuild()
         {
@@ -158,7 +240,7 @@ namespace Nook
             _ticks.Clear();
 
             _hoverIndex = -1;
-            _openIndex = -1;
+            _openIndex = _open != null ? _manager.State.Drawers.IndexOf(_open.Data) : -1;
 
             foreach (var drawer in _manager.State.Drawers)
             {
@@ -167,7 +249,7 @@ namespace Nook
                     Width = 5,
                     Height = 13,
                     CornerRadius = new CornerRadius(0, 0, 2, 2),
-                    Background = new SolidColorBrush(Color.FromArgb(0x38, 0xF4, 0xF5, 0xF7)),
+                    Background = TickIdleBrush,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Top,
                     IsHitTestVisible = false
@@ -192,33 +274,21 @@ namespace Nook
 
             if (_openIndex >= _manager.State.Drawers.Count) ClosePanelNow();
 
-            double w = RailWidth;
-            Width = w;
-            Height = BarHeight;
-            Left = Work.Left + (Work.Width - w) / 2;
-            if (!_revealed) Top = Work.Top - BarHeight;
+            PlaceOnMonitor(_monitor, _revealed);
+            Highlight(_hoverIndex);
         }
 
         private void Highlight(int index)
         {
             for (int i = 0; i < _ticks.Count; i++)
             {
-                bool on = i == index || i == _openIndex;
+                bool isPinnedOpen = i < _manager.State.Drawers.Count &&
+                                    _manager.IsDrawerExpanded(_manager.State.Drawers[i].Id);
+                bool on = i == index || i == _openIndex || isPinnedOpen;
 
                 _ticks[i].Height = on ? 22 : 13;
-                _ticks[i].Background = on
-                    ? new SolidColorBrush(App.AccentColor)
-                    : new SolidColorBrush(Color.FromArgb(0x38, 0xF4, 0xF5, 0xF7));
-
-                _ticks[i].Effect = on
-                    ? new System.Windows.Media.Effects.DropShadowEffect
-                    {
-                        Color = App.AccentColor,
-                        BlurRadius = 14,
-                        ShadowDepth = 0,
-                        Opacity = 0.55
-                    }
-                    : null;
+                _ticks[i].Background = on ? _tickActiveBrush : TickIdleBrush;
+                _ticks[i].Effect = on ? _tickGlowEffect : null;
             }
         }
 
@@ -231,6 +301,15 @@ namespace Nook
 
         private void Poll()
         {
+            var raw = System.Windows.Forms.Cursor.Position;
+            var cursorMon = MonitorHelper.FromPoint(raw);
+
+            // 轨未展开且无非固定面板打开时，跟随鼠标所在屏幕检测遮挡与唤出
+            if (!_revealed && _open == null)
+            {
+                _fullscreen.TargetMonitor = cursorMon.Handle;
+            }
+
             var occ = _fullscreen.Mode;
 
             // 真·全屏：彻底让位，连临时冒头都不给
@@ -238,10 +317,14 @@ namespace Nook
             {
                 if (_revealed) HideRail(true);
                 HideHint();
-                ClosePanelNow();
+                _manager.CloseAllExpandedPanels();
+                _open = null;
+                _openIndex = -1;
                 _peekFrom = DateTime.MinValue;
                 return;
             }
+
+            bool atCursorTopEdge = raw.Y <= cursorMon.WorkPx.Top + 2;
 
             // 最大化：只有鼠标贴着最顶边停一下才临时冒出来
             if (occ == Occlusion.Maximized && !_revealed)
@@ -249,14 +332,13 @@ namespace Nook
                 // 刚收起还在滑出动画里，别又把它叫出来
                 if (DateTime.Now < _suppressPeekUntil) return;
 
-                var q = CursorDip();
-
-                if (q.Y <= 2)
+                if (atCursorTopEdge)
                 {
                     if (_peekFrom == DateTime.MinValue) _peekFrom = DateTime.Now;
                     else if ((DateTime.Now - _peekFrom).TotalMilliseconds >= PeekDwellMs)
                     {
                         _peekFrom = DateTime.MinValue;
+                        SwitchMonitorIfNeeded(cursorMon);
                         Reveal();
                     }
                 }
@@ -284,24 +366,39 @@ namespace Nook
                 return;
             }
 
-            var p = CursorDip();
-            bool atTopEdge = p.Y <= 2;
-
             if (!_revealed)
             {
-                if (atTopEdge || AlwaysVisible) Reveal();
+                if (atCursorTopEdge)
+                {
+                    SwitchMonitorIfNeeded(cursorMon);
+                    Reveal();
+                }
+                else if (AlwaysVisible)
+                {
+                    Reveal();
+                }
                 return;
             }
 
-            bool overRail = IsOverRail(p);
-            bool overPanel = IsOverPanel(p);
+            // 如果轨处于常驻但鼠标推到了另一块屏的顶边，把轨顺滑迁过去
+            if (atCursorTopEdge && cursorMon.Handle != _monitor.Handle && _open == null)
+            {
+                SwitchMonitorIfNeeded(cursorMon);
+            }
+
+            // 物理像素命中：彻底免疫多屏混合 DPI 偏差
+            bool overRail = _revealed && MonitorHelper.ContainsScreenPoint(this, raw);
+            bool overPanel = IsOverAnyPanel(raw);
 
             if (overRail || overPanel) _leaveSince = DateTime.MinValue;
             else if (_leaveSince == DateTime.MinValue) _leaveSince = DateTime.Now;
 
+            double localYDip = (raw.Y - _monitor.WorkPx.Top) / _monitor.ScaleY;
+            double localXDip = raw.X / _monitor.ScaleX;
+
             // 最大化时：光标还在顶部带（含标题栏区域）就一直展开，别跟着动画位置抖。
             // 只有真正往下离开顶部带，才收起。
-            if (occ == Occlusion.Maximized && p.Y > TopZoneHeight && !overPanel &&
+            if (occ == Occlusion.Maximized && localYDip > TopZoneHeight && !overPanel &&
                 _leaveSince != DateTime.MinValue &&
                 (DateTime.Now - _leaveSince).TotalMilliseconds >= 280)
             {
@@ -314,7 +411,7 @@ namespace Nook
             }
 
             // 贴到最顶边只唤出轨；往下一丁点再开始计时，避免"只看一眼"就弹面板
-            int index = (overRail && p.Y >= 5) ? IndexAt(p.X) : -1;
+            int index = (overRail && localYDip >= 5) ? IndexAt(localXDip) : -1;
 
             if (index != _hoverIndex)
             {
@@ -337,14 +434,14 @@ namespace Nook
             // 按下瞬间记个起点：用来区分"点一下"和"按住拖东西"
             if (leftDown && !_leftWasDown)
             {
-                _outsidePressAt = CursorDip();
+                _outsidePressAtPx = raw;
                 _outsidePressTime = DateTime.Now;
             }
 
             bool draggingByMouse = leftDown &&
                 (DateTime.Now - _outsidePressTime).TotalMilliseconds > 60 &&
-                (Math.Abs(CursorDip().X - _outsidePressAt.X) > 4 ||
-                 Math.Abs(CursorDip().Y - _outsidePressAt.Y) > 4);
+                (Math.Abs(raw.X - _outsidePressAtPx.X) > 4 ||
+                 Math.Abs(raw.Y - _outsidePressAtPx.Y) > 4);
 
             if (CloseOnLeave && _open != null && _leaveSince != DateTime.MinValue &&
                 (DateTime.Now - _leaveSince).TotalMilliseconds >= AwayCloseMs &&
@@ -356,12 +453,11 @@ namespace Nook
             }
 
             // 关掉"离开即收"后：松开鼠标时才判断——原地松开算点击外面，拖拽过就不算
-            if (!CloseOnLeave && _open != null && !_pressed && !leftDown && _leftWasDown &&
+            if (!CloseOnLeave && _open != null && !_open.IsPinned && !_pressed && !leftDown && _leftWasDown &&
                 !overPanel && !overRail)
             {
-                var q2 = CursorDip();
-                bool moved = Math.Abs(q2.X - _outsidePressAt.X) > 4 ||
-                             Math.Abs(q2.Y - _outsidePressAt.Y) > 4;
+                bool moved = Math.Abs(raw.X - _outsidePressAtPx.X) > 4 ||
+                             Math.Abs(raw.Y - _outsidePressAtPx.Y) > 4;
 
                 if (!moved)
                 {
@@ -380,15 +476,17 @@ namespace Nook
             }
         }
 
-        private bool IsOverRail(Point p) =>
-            _revealed && p.X >= Left && p.X <= Left + Width && p.Y >= Top && p.Y <= Top + BarHeight;
-
-        private bool IsOverPanel(Point p)
+        private bool IsOverAnyPanel(Drawing.Point raw)
         {
-            if (_open == null) return false;
+            if (_open != null && MonitorHelper.ContainsScreenPoint(_open, raw)) return true;
 
-            return p.X >= _open.Left && p.X <= _open.Left + _open.Width
-                && p.Y >= _open.Top && p.Y <= _open.Top + _open.Height;
+            foreach (var p in _manager.Panels)
+            {
+                if (p.IsExpanded && MonitorHelper.ContainsScreenPoint(p, raw))
+                    return true;
+            }
+
+            return false;
         }
 
         private int IndexAt(double x)
@@ -403,13 +501,6 @@ namespace Nook
         private double TickCenter(int index) =>
             Left + LeftPad + index * SlotWidth + SlotWidth / 2;
 
-        private Point CursorDip()
-        {
-            var raw = System.Windows.Forms.Cursor.Position;
-            double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-            return new Point(raw.X / scale, raw.Y / scale);
-        }
-
         // ==================== 面板 ====================
 
         internal DrawerWindow? OpenPanel => _open;
@@ -417,16 +508,30 @@ namespace Nook
         internal async void OpenIndex(int index)
         {
             if (index < 0 || index >= _manager.State.Drawers.Count) return;
-            if (_openIndex == index && _open != null) return;
-
-            if (_open != null)
-            {
-                _open.ClosePanelNow();
-                _open = null;
-            }
 
             var data = _manager.State.Drawers[index];
             var window = _manager.GetOrCreatePanel(data);
+
+            // 如果目标抽屉已经以固定态展开着，只需提到最前，不重复开关
+            if (window.IsExpanded)
+            {
+                WindowStyleHelper.SetTopmost(window);
+                if (!window.IsPinned)
+                {
+                    _open = window;
+                    _openIndex = index;
+                }
+                Highlight(index);
+                return;
+            }
+
+            // 已固定的旧抽屉保持展开（支持多抽屉同屏钉住）；只收起未固定的旧抽屉
+            if (_open != null && !ReferenceEquals(_open, window))
+            {
+                if (!_open.IsPinned) _open.ClosePanelNow();
+                _open = null;
+                _openIndex = -1;
+            }
 
             HideHint();
 
@@ -438,7 +543,7 @@ namespace Nook
             _openIndex = index;
 
             // 不是悬停开的（比如从托盘点抽屉），先给 2.5 秒，否则下一秒就被判"离得远"收掉
-            if (!IsOverRail(CursorDip()))
+            if (!MonitorHelper.ContainsScreenPoint(this, System.Windows.Forms.Cursor.Position))
             {
                 _leaveSince = DateTime.MinValue;
                 _graceUntil = DateTime.Now.AddMilliseconds(2500);
@@ -448,7 +553,7 @@ namespace Nook
 
             try
             {
-                await window.OpenPanelAsync(TickCenter(index), Work.Top + BarHeight);
+                await window.OpenPanelAsync(TickCenter(index), Work.Top + BarHeight, _monitor);
             }
             catch (Exception ex)
             {
@@ -458,7 +563,8 @@ namespace Nook
 
         private void ClosePanelNow()
         {
-            _open?.ClosePanelNow();
+            if (_open != null && !_open.IsPinned)
+                _open.ClosePanelNow();
             _open = null;
             _openIndex = -1;
         }
@@ -468,7 +574,8 @@ namespace Nook
         private void Rail_DragOver(object sender, DragEventArgs e)
         {
             bool ours = e.Data.GetDataPresent(DrawerWindow.DragDrawerFormat)
-                     && e.Data.GetDataPresent(DrawerWindow.DragPathFormat);
+                     && (e.Data.GetDataPresent(DrawerWindow.DragPathsFormat)
+                         || e.Data.GetDataPresent(DrawerWindow.DragPathFormat));
 
             if (!ours)
             {
@@ -504,9 +611,17 @@ namespace Nook
             _externalDrag = false;
             DragMarker.Visibility = Visibility.Collapsed;
 
-            if (e.Data.GetData(DrawerWindow.DragDrawerFormat) is not string fromId ||
-                e.Data.GetData(DrawerWindow.DragPathFormat) is not string path)
+            if (e.Data.GetData(DrawerWindow.DragDrawerFormat) is not string fromId)
                 return;
+
+            string[]? paths = e.Data.GetData(DrawerWindow.DragPathsFormat) as string[];
+            if ((paths == null || paths.Length == 0) &&
+                e.Data.GetData(DrawerWindow.DragPathFormat) is string single)
+            {
+                paths = new[] { single };
+            }
+
+            if (paths == null || paths.Length == 0) return;
 
             int target = IndexAt(Left + e.GetPosition(this).X);
             if (target < 0 || target >= _manager.State.Drawers.Count) return;
@@ -514,7 +629,7 @@ namespace Nook
             var to = _manager.State.Drawers[target];
             if (string.Equals(fromId, to.Id, StringComparison.Ordinal)) return;
 
-            _manager.MoveItemToDrawer(fromId, path, to.Id);
+            _manager.MoveItemsToDrawer(fromId, paths, to.Id);
             e.Effects = DragDropEffects.Move;
             e.Handled = true;
         }
@@ -524,7 +639,7 @@ namespace Nook
             if (index < 0 || index >= _manager.State.Drawers.Count) { HideHint(); return; }
 
             _hint ??= new HintWindow();
-            _hint.ShowFor(_manager.State.Drawers[index], TickCenter(index), Work.Top + BarHeight + 8);
+            _hint.ShowFor(_manager.State.Drawers[index], TickCenter(index), Work.Top + BarHeight + 8, Work);
         }
 
         private void HideHint() => _hint?.HideHint();
@@ -654,15 +769,6 @@ namespace Nook
             OpenIndex(index);
         }
 
-        private void OnFullscreenChanged(bool fullscreen)
-        {
-            if (!fullscreen) return;
-
-            HideRail(true);
-            HideHint();
-            ClosePanelNow();
-        }
-
         public void SavePng(string path)
         {
             var dpi = VisualTreeHelper.GetDpi(this);
@@ -693,7 +799,7 @@ namespace Nook
             Reveal();
 
             foreach (var tick in _ticks)
-                tick.Background = new SolidColorBrush(App.AccentColor);
+                tick.Background = _tickActiveBrush;
 
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
             timer.Tick += (_, _) =>

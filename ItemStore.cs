@@ -116,10 +116,10 @@ namespace Nook
             }
         }
 
-        /// <summary>把搬进来的东西搬回原位置。</summary>
-        public static void MoveBack(ItemData item)
+        /// <summary>把搬进来的东西搬回原位置。返回 false 表示原文件仍在抽屉目录中且搬移失败。</summary>
+        public static bool MoveBack(ItemData item)
         {
-            if (item == null || string.IsNullOrEmpty(item.OriginalPath)) return;
+            if (item == null || string.IsNullOrEmpty(item.OriginalPath)) return true;
 
             try
             {
@@ -131,7 +131,7 @@ namespace Nook
                     // 文件已经不在了，别硬来，只清掉记录
                     Log.Write($"move back skipped, missing: {item.Path}");
                     item.OriginalPath = null;
-                    return;
+                    return true;
                 }
 
                 string parent = Path.GetDirectoryName(item.OriginalPath) ?? "";
@@ -139,7 +139,7 @@ namespace Nook
                     Directory.CreateDirectory(parent);
 
                 string? target = Unique(item.OriginalPath, isDir);
-                if (target == null) return;
+                if (target == null) return false;
 
                 if (isDir) Directory.Move(item.Path, target);
                 else File.Move(item.Path, target);
@@ -147,10 +147,12 @@ namespace Nook
                 Log.Write($"moved back: {item.Path} -> {target}");
                 item.Path = target;
                 item.OriginalPath = null;
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Write($"move back failed {item.Path}: {ex.Message}");
+                return false;
             }
         }
 

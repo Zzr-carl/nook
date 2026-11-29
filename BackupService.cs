@@ -106,10 +106,17 @@ namespace Nook
                 string safety = Path.Combine(AutoDir, $"before-restore-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
                 try { Create(Store.Load(), safety); } catch (Exception ex) { Log.Write("safety backup failed: " + ex.Message); }
 
-                // 还原图标快照
+                // 还原图标快照：统一落在本机图标快照目录，避免任意路径写入并兼容跨机/换用户名恢复
+                var remappedIcons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string restoredDir = Path.Combine(IconSnapshot.Root, "restored");
+
                 var indexEntry = zip.GetEntry(IndexEntry);
                 if (indexEntry != null)
                 {
+                    Directory.CreateDirectory(restoredDir);
+                    string fullRestoredDir = Path.GetFullPath(restoredDir)
+                        .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
                     using var reader = new StreamReader(indexEntry.Open(), Encoding.UTF8);
                     string? line;
                     while ((line = reader.ReadLine()) != null)
@@ -117,18 +124,38 @@ namespace Nook
                         string[] parts = line.Split('|', 2);
                         if (parts.Length != 2) continue;
 
-                        var entry = zip.GetEntry(IconFolder + parts[0]);
+                        string safeName = Path.GetFileName(parts[0].Trim());
+                        if (string.IsNullOrEmpty(safeName) || safeName != parts[0].Trim()) continue;
+
+                        var entry = zip.GetEntry(IconFolder + safeName);
                         if (entry == null) continue;
 
                         try
                         {
-                            string dir = Path.GetDirectoryName(parts[1]) ?? "";
-                            if (dir.Length > 0) Directory.CreateDirectory(dir);
-                            entry.ExtractToFile(parts[1], true);
+                            string dest = Path.GetFullPath(Path.Combine(restoredDir, safeName));
+                            if (!dest.StartsWith(fullRestoredDir, StringComparison.OrdinalIgnoreCase)) continue;
+
+                            entry.ExtractToFile(dest, true);
+                            remappedIcons[parts[1]] = dest;
                         }
                         catch (Exception ex)
                         {
-                            Log.Write($"icon restore skipped {parts[1]}: {ex.Message}");
+                            Log.Write($"icon restore skipped {safeName}: {ex.Message}");
+                        }
+                    }
+                }
+
+                if (remappedIcons.Count > 0)
+                {
+                    foreach (var drawer in state.Drawers)
+                    {
+                        foreach (var item in drawer.Items)
+                        {
+                            if (!string.IsNullOrEmpty(item.IconCache) &&
+                                remappedIcons.TryGetValue(item.IconCache, out string? mapped))
+                            {
+                                item.IconCache = mapped;
+                            }
                         }
                     }
                 }

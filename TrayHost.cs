@@ -1,6 +1,8 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -16,6 +18,8 @@ namespace Nook
         private readonly ContextMenu _menu;
         private Window? _anchor;
         private AccentWindow? _accentWin;
+        private ImportWindow? _importWin;
+        private bool _autostartCached;
         private bool _disposed;
 
         public TrayHost(DrawerManager manager)
@@ -26,7 +30,6 @@ namespace Nook
             {
                 Style = (Style)Application.Current.FindResource("NookMenu")
             };
-            _menu.Opened += (_, _) => Rebuild();
 
             _icon = new WinForms.NotifyIcon
             {
@@ -35,6 +38,15 @@ namespace Nook
                 Text = "Nook"
             };
             _icon.MouseUp += OnTrayMouseUp;
+
+            // 在后台查一次计划任务，避免每次右键托盘在 UI 线程同步调 Schedule.Service COM
+            _ = RefreshAutostartAsync();
+        }
+
+        private async Task RefreshAutostartAsync()
+        {
+            bool enabled = await Task.Run(() => Nook.Startup.IsEnabled);
+            _autostartCached = enabled;
         }
 
         /// <summary>菜单第一次打开时才建锚点窗口——开机时省下 300ms。</summary>
@@ -67,6 +79,20 @@ namespace Nook
 
             _accentWin.Show();
             _accentWin.Activate();
+        }
+
+        /// <summary>批量收纳桌面窗口单例。</summary>
+        public void ShowImportWindow(DrawerData? preferred = null)
+        {
+            if (_importWin != null && _importWin.IsLoaded)
+            {
+                _importWin.Activate();
+                return;
+            }
+
+            _importWin = new ImportWindow(_manager, preferred);
+            _importWin.Show();
+            _importWin.Activate();
         }
 
         private void OnTrayMouseUp(object? sender, WinForms.MouseEventArgs e)
@@ -109,13 +135,17 @@ namespace Nook
             create.Click += (_, _) => _manager.CreateDrawer();
             _menu.Items.Add(create);
 
+            var import = new MenuItem { Header = "从桌面批量收纳…" };
+            import.Click += (_, _) => ShowImportWindow();
+            _menu.Items.Add(import);
+
             var restore = new MenuItem { Header = "把抽屉里的文件还原到桌面" };
             restore.Click += (_, _) => _manager.RestoreAllToDesktop();
             _menu.Items.Add(restore);
 
             _menu.Items.Add(Separator());
 
-            var backup = new MenuItem { Header = "备份抽屉…" };
+            var backup = new MenuItem { Header = "备份抽屉配置…" };
             backup.Click += (_, _) => BackupDrawers();
             _menu.Items.Add(backup);
 
@@ -129,12 +159,19 @@ namespace Nook
             {
                 Header = "开机自启",
                 IsCheckable = true,
-                IsChecked = Nook.Startup.IsEnabled
+                IsChecked = _autostartCached
             };
             autoRun.Click += (_, _) =>
             {
-                if (!Nook.Startup.SetEnabled(!Nook.Startup.IsEnabled))
-                    MessageBox.Show("写注册表失败，可能被安全软件拦了。", "Nook");
+                bool target = !_autostartCached;
+                if (Nook.Startup.SetEnabled(target))
+                {
+                    _autostartCached = target;
+                }
+                else
+                {
+                    MessageBox.Show("设置开机自启计划任务失败，可能被安全软件拦截了。", "Nook");
+                }
             };
             _menu.Items.Add(autoRun);
 
@@ -180,16 +217,49 @@ namespace Nook
 
             _menu.Items.Add(Separator());
 
+            var openData = new MenuItem { Header = "打开数据目录" };
+            openData.Click += (_, _) => OpenDataDir();
+            _menu.Items.Add(openData);
+
+            var openLog = new MenuItem { Header = "查看运行日志" };
+            openLog.Click += (_, _) => OpenLogFile();
+            _menu.Items.Add(openLog);
+
+            _menu.Items.Add(Separator());
+
             var quit = new MenuItem { Header = "退出 Nook" };
             quit.Click += (_, _) => Application.Current.Shutdown();
             _menu.Items.Add(quit);
+        }
+
+        private static void OpenDataDir()
+        {
+            try
+            {
+                Directory.CreateDirectory(Store.DataDir);
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{Store.DataDir}\"") { UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        private static void OpenLogFile()
+        {
+            try
+            {
+                Log.Flush();
+                if (File.Exists(Log.FilePath))
+                    Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true });
+                else
+                    MessageBox.Show("当前还没有运行日志文件。", "Nook");
+            }
+            catch { }
         }
 
         private void BackupDrawers()
         {
             var dialog = new Microsoft.Win32.SaveFileDialog
             {
-                Title = "备份抽屉",
+                Title = "备份抽屉配置（不含原文件本体）",
                 FileName = BackupService.SuggestName(),
                 DefaultExt = ".zip",
                 Filter = "Nook 备份|*.zip",
@@ -202,7 +272,7 @@ namespace Nook
             _manager.SnapshotAllIcons();
 
             string? path = _manager.BackupTo(dialog.FileName);
-            Notify(path == null ? "备份失败，详情见日志" : "备份完成\n" + path,
+            Notify(path == null ? "备份失败，详情见日志" : "备份完成（仅含抽屉结构与图标快照，不含原文件本体）\n" + path,
                    path == null ? WinForms.ToolTipIcon.Error : WinForms.ToolTipIcon.Info);
         }
 
@@ -223,7 +293,7 @@ namespace Nook
             string info = manifest ?? "（无法读取清单）";
 
             var ok = MessageBox.Show(
-                $"即将用这个备份替换当前的抽屉配置：\n\n{info}\n\n当前状态会先自动另存一份。继续？",
+                $"即将用这个备份替换当前的抽屉配置（仅恢复抽屉分组、设置与图标快照，不会修改原文件本体）：\n\n{info}\n\n当前状态会先自动另存一份。继续？",
                 "Nook", MessageBoxButton.OKCancel, MessageBoxImage.Question);
 
             if (ok != MessageBoxResult.OK) return;

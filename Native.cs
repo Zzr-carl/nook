@@ -6,9 +6,7 @@ namespace Nook
     internal static class Native
     {
         // ---------- Shell 缩略图 / 图标工厂 ----------
-        public const int SIIGBF_RESIZETOFIT = 0x00;
         public const int SIIGBF_BIGGERSIZEOK = 0x01;
-        public const int SIIGBF_ICONONLY = 0x04;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct NativeSize
@@ -88,8 +86,5 @@ namespace Nook
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
-
-        [DllImport("user32.dll")]
-        public static extern bool SetForegroundWindow(IntPtr hWnd);
     }
 }

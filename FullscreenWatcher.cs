@@ -24,23 +24,36 @@ namespace Nook
     internal sealed class FullscreenWatcher : IDisposable
     {
         private readonly DispatcherTimer _timer;
+        private readonly StringBuilder _clsBuf = new(128);
         private Occlusion _last = Occlusion.None;
+        private IntPtr _targetMonitor;
 
         public event Action<Occlusion>? Changed;
 
         public Occlusion Mode { get; private set; } = Occlusion.None;
 
+        /// <summary>当前要检测的显示器句柄；IntPtr.Zero 表示跟随前台窗口。</summary>
+        public IntPtr TargetMonitor
+        {
+            get => _targetMonitor;
+            set
+            {
+                if (_targetMonitor == value) return;
+                _targetMonitor = value;
+                Poll();
+            }
+        }
+
         public FullscreenWatcher()
         {
-            // 250ms 一次：进出全屏要跟得上，游戏里手一滑碰到顶边就被误开更糟
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
             _timer.Tick += (_, _) => Poll();
             _timer.Start();
         }
 
         private void Poll()
         {
-            var now = Detect();
+            var now = Detect(_targetMonitor);
             if (now == _last) return;
 
             _last = now;
@@ -50,23 +63,28 @@ namespace Nook
             Changed?.Invoke(now);
         }
 
-        private static Occlusion Detect()
+        private Occlusion Detect(IntPtr targetMonitor)
         {
+            IntPtr fg = GetForegroundWindow();
+            IntPtr fgMon = fg != IntPtr.Zero ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : IntPtr.Zero;
+
+            // 多屏时，另一块屏上的全屏/最大化窗口不遮挡当前光标所在屏
+            bool sameMonitor = targetMonitor == IntPtr.Zero || fgMon == IntPtr.Zero || fgMon == targetMonitor;
+
             // 一、系统告诉我们有独占全屏（游戏最可靠的一条）
-            if (SHQueryUserNotificationState(out int quns) == 0 &&
+            if (sameMonitor && SHQueryUserNotificationState(out int quns) == 0 &&
                 quns is QUNS_BUSY or QUNS_D3D_FULL_SCREEN or QUNS_PRESENTATION)
                 return Occlusion.Fullscreen;
 
-            IntPtr fg = GetForegroundWindow();
-            if (fg == IntPtr.Zero) return Occlusion.None;
+            if (fg == IntPtr.Zero || !sameMonitor) return Occlusion.None;
 
             GetWindowThreadProcessId(fg, out uint pid);
             if (pid == (uint)Environment.ProcessId) return Occlusion.None;
 
-            var cls = new StringBuilder(128);
-            GetClassName(fg, cls, cls.Capacity);
+            _clsBuf.Clear();
+            GetClassName(fg, _clsBuf, _clsBuf.Capacity);
 
-            string name = cls.ToString();
+            string name = _clsBuf.ToString();
             if (name is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Windows.UI.Core.CoreWindow")
                 return Occlusion.None;
 
@@ -81,9 +99,8 @@ namespace Nook
             // 二、无边框 + 铺满整块屏幕 = 全屏
             if (!GetVisibleRect(fg, out RECT wr)) return Occlusion.None;
 
-            IntPtr mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            if (!GetMonitorInfo(mon, ref mi)) return Occlusion.None;
+            if (!GetMonitorInfo(fgMon, ref mi)) return Occlusion.None;
 
             RECT mr = mi.rcMonitor;
 

@@ -56,6 +56,8 @@ namespace Nook
         private static readonly string Dir =
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Nook");
 
+        public static string DataDir => Dir;
+
         private static readonly string FilePath = Path.Combine(Dir, "drawers.json");
 
         private static readonly JsonSerializerOptions Options = new()
